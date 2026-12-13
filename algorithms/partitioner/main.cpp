@@ -204,34 +204,14 @@ int get_air_conditioners_controller_size(const string& name)
   throw 1;
 }
 
-int get_advection2D_size(const string& name)
-{
-  size_t last_underscore = name.find_last_of('_');
-  size_t last_dot = name.find_last_of('.');
-
-  if (last_underscore != std::string::npos && last_dot != std::string::npos) {
-    // Extract the string between '_' and '.'
-    std::string size_str = name.substr(last_underscore + 1, last_dot - last_underscore - 1);
-    int size = std::stoi(size_str);
-    return size;
-  }
-
-  cerr << "the file does not have the expected format" << std::endl;
-  throw 1;
-}
-
-SBG::LIB::WeightedSBGraph get_sbg(const std::string& filename, unsigned number_of_parts, bool duplicate_conns)
+SBG::LIB::WeightedSBGraph get_sbg(const std::string& filename, unsigned number_of_parts, bool compact_maps)
 {
   if (filename.find("air_conditioners_cont") != std::string::npos) {
     auto size = get_air_conditioners_controller_size(filename);
-    auto sb_graph = create_air_conditioners_with_controller_graph(size, number_of_parts, duplicate_conns);
-    return sb_graph;
-  } else if (filename.find("advection2D") != std::string::npos) {
-    auto size = get_air_conditioners_controller_size(filename);
-    auto sb_graph = create_advection2D_graph(size);
+    auto sb_graph = create_air_conditioners_with_controller_graph(size, number_of_parts, compact_maps);
     return sb_graph;
   } else {
-    auto sb_graph = build_sb_graph(filename, false);
+    auto sb_graph = build_sb_graph(filename, compact_maps);
     cout << sb_graph << endl;
     return sb_graph;
   }
@@ -241,28 +221,9 @@ SBG::LIB::WeightedSBGraph build_computational_sbg(const PartitionerParams& param
 {
   cout << "Building computational SB Graph" << endl;
   SBG::LIB::WeightedSBGraph sb_graph = get_sbg(*params.filename, *params.number_of_partitions, true);
-
-  if (not params.filename->find("air_conditioners_cont") != std::string::npos) {
-    return sb_graph;
-  }
-  return sb_graph;
-
-  // This is a hack to get intervals from their relations
-  auto new_vertices = split_sets_according_to_relations(sb_graph);
-
-  // check that all vertices were included
-  if (sanity_check_enabled) {
-    auto diff1 = new_vertices.difference(sb_graph.V());
-    assert(diff1.isEmpty());
-
-    auto diff2 = sb_graph.V().difference(new_vertices);
-    assert(diff2.isEmpty());
-
-    cout << "diff1 " << diff1 << ", " << "diff2 " << diff2 << " " << diff2.isEmpty() << endl;
-  }
+  cout << sb_graph << endl;
 
 #ifdef SBG_PARTITIONER_LOGGING
-  cout << "sb_graph: " << sb_graph << endl;
   cout << "connections:\n";
   SBG::LIB::PWMap pw_map1 = sb_graph.map1();
   SBG::LIB::PWMap pw_map2 = sb_graph.map2();
@@ -274,12 +235,7 @@ SBG::LIB::WeightedSBGraph build_computational_sbg(const PartitionerParams& param
   cout << endl;
 #endif
 
-  auto map1 = sb_graph.map1();
-  map1.compact();
-  auto map2 = sb_graph.map2();
-  map2.compact();
-
-  return SBG::LIB::WeightedSBGraph(new_vertices, SBG::LIB::PWMap(), map1, map2, SBG::LIB::PWMap());
+  return sb_graph;
 }
 
 tuple<SBG::LIB::WeightedSBGraph, PartitionMap, double, double> run_partitioner(const PartitionerParams& params)

@@ -104,6 +104,21 @@ TEST(create_sb_graph, PartitionerTests)
   test_create_sb_graph(get_full_file_name("advection.json"), {Set(0, 1, 0), Set(1, 1, 99)}, {Set(100, 1, 100), Set(101, 1, 198)},
                        {Expression(Rational(0), 0), Expression(Rational(1), -100)}, {Set(100, 1, 100), Set(101, 1, 198)},
                        {Expression(Rational(1), -99), Expression(Rational(1), -99)});
+
+  // 2D: the four nodes define the same variable u, so they are flattened to the same array
+  // u[1:100]x[1:100]. Every dimension is shifted so it begins in 0 (input is 1-based).
+  auto box = [](Int lo_0, Int hi_0, Int lo_1, Int hi_1) { return Set(lo_0, 1, hi_0).cartesianProduct(Set(lo_1, 1, hi_1)); };
+  auto exp_2d = [](Int slope_0, Int offset_0, Int slope_1, Int offset_1) {
+    return Expression(Rational(slope_0), offset_0).cartesianProduct(Expression(Rational(slope_1), offset_1));
+  };
+  const std::vector<Set> advection_2D_edges = {box(100, 100, 0, 0), box(101, 198, 0, 0),  box(199, 199, 0, 0),  box(200, 200, 1, 98),
+                                               box(201, 299, 0, 0), box(300, 398, 1, 98), box(399, 399, 1, 99), box(400, 497, 1, 99)};
+  test_create_sb_graph(get_full_file_name("advection2D.json"), {box(0, 99, 0, 99)}, advection_2D_edges,
+                       {exp_2d(0, 0, 0, 0), exp_2d(1, -100, 0, 0), exp_2d(0, 0, 0, 0), exp_2d(0, 0, 1, 0), exp_2d(1, -200, 0, 0),
+                        exp_2d(1, -299, 1, 0), exp_2d(0, 0, 1, 0), exp_2d(1, -399, 1, 0)},
+                       advection_2D_edges,
+                       {exp_2d(1, -99, 0, 0), exp_2d(1, -99, 0, 0), exp_2d(0, 0, 1, 1), exp_2d(0, 0, 1, 1), exp_2d(1, -200, 1, 1),
+                        exp_2d(1, -299, 1, 1), exp_2d(1, -398, 1, 0), exp_2d(1, -398, 1, 0)});
 }
 
 TEST(initial_partition, PartitionerTests)

@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-AIR_CONDITIONERS_DATA_DIR = REPO_ROOT / "test" / "partitioner" / "external_tools" / "data"
+TEST_DATA_DIR = REPO_ROOT / "test" / "partitioner" / "external_tools" / "data"
 
 SIZES_PARTS = [
     (1000, 4),
@@ -33,7 +33,7 @@ TIME_PARTITION_RE = re.compile(r"time_to_partitionate\s*=\s*([\d.]+)\s*ms")
 
 def advection2d_filename(size: int) -> str:
     # Read from disk: build_sb_graph() parses the real json file.
-    path = AIR_CONDITIONERS_DATA_DIR / f"advection2D_{size}.json"
+    path = TEST_DATA_DIR / f"advection2D_{size}.json"
     if not path.exists():
         raise FileNotFoundError(f"missing fixture: {path}")
     return str(path)
@@ -41,7 +41,7 @@ def advection2d_filename(size: int) -> str:
 
 def air_conditioners_filename(size: int) -> str:
     # Read from disk: build_sb_graph() parses the real json file.
-    path = AIR_CONDITIONERS_DATA_DIR / f"air_conditioners_{size}.json"
+    path = TEST_DATA_DIR / f"air_conditioners_{size}.json"
     if not path.exists():
         raise FileNotFoundError(f"missing fixture: {path}")
     return str(path)

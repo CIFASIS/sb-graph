@@ -32,8 +32,11 @@ TIME_PARTITION_RE = re.compile(r"time_to_partitionate\s*=\s*([\d.]+)\s*ms")
 
 
 def advection2d_filename(size: int) -> str:
-    # Not read from disk: get_sbg() only parses the size out of the name.
-    return f"advection2D_{size}.json"
+    # Read from disk: build_sb_graph() parses the real json file.
+    path = AIR_CONDITIONERS_DATA_DIR / f"advection2D_{size}.json"
+    if not path.exists():
+        raise FileNotFoundError(f"missing fixture: {path}")
+    return str(path)
 
 
 def air_conditioners_filename(size: int) -> str:

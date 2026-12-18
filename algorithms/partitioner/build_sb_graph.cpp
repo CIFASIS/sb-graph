@@ -101,12 +101,12 @@ std::ostream& operator<<(std::ostream& os, const Var& var)
 
 struct Node {
   int id;
-  int weight;
+  optional<int> weight;  // weight of the variable it defines, unset if the input does not give it
   vector<pair<int, int>> intervals;
   vector<Var> rhs;
   vector<Var> lhs;
 
-  Node(int id, int weight, vector<pair<int, int>>&& intervals, vector<Var>&& rhs, vector<Var>&& lhs)
+  Node(int id, optional<int> weight, vector<pair<int, int>>&& intervals, vector<Var>&& rhs, vector<Var>&& lhs)
       : id(id), weight(weight), intervals(intervals), rhs(rhs), lhs(lhs)
   {
   }
@@ -116,7 +116,13 @@ struct Node {
 {
   os << "id: \"" << node.id << "\" " << endl;
 
-  os << "weight: " << node.weight << endl;
+  os << "weight: ";
+  if (node.weight) {
+    os << *node.weight;
+  } else {
+    os << "-";
+  }
+  os << endl;
 
   os << "intervals: ";
   for (const auto& interval : node.intervals) {
@@ -192,7 +198,7 @@ map<int, Node> create_node_objects_from_json(const Document& document)
     assert(node.HasMember("id") and node["id"].IsInt());
     unsigned id = node["id"].GetInt();
 
-    int node_weight = 1;  // default value
+    optional<int> node_weight;  // unset, the weight of its variable is resolved when creating the set of nodes
     if (node.HasMember("weight")) {
       assert(node["weight"].IsInt());
       node_weight = node["weight"].GetInt();
@@ -282,15 +288,25 @@ pair<Int, Int> get_dimension_bounds(const Set& set, size_t dim)
 /// two boxes that are disjoint in one dimension are disjoint. The other dimensions are shifted by
 /// the same amount for every array (dimension_offsets), so they begin in 0 and keep their relative
 /// positions.
+/// The weight belongs to the variable: nodes of the same variable without weight take the one given
+/// by the others, and if none gives it, it is 1. Arrays with weight 1 are not stored, since it is
+/// the default value.
 tuple<Set, NodeWeight> create_set_of_nodes(const map<int, Node>& nodes, map<int, int>& node_offsets, vector<int>& dimension_offsets,
                                            int& max_value)
 {
   // Group nodes by variable, keeping the order in which variables appear
-  vector<pair<string, Set>> arrays;       // variable id and its elements
-  map<string, vector<int>> nodes_by_var;  // node ids of each variable
+  vector<pair<string, Set>> arrays;          // variable id and its elements
+  map<string, vector<int>> nodes_by_var;     // node ids of each variable
+  map<string, optional<int>> weight_by_var;  // weight of each variable
   for (const auto& [id, node] : nodes) {
     const string& var_id = node.lhs[0].id;
     Set image = get_lhs_image(node);
+
+    if (node.weight) {
+      optional<int>& var_weight = weight_by_var[var_id];
+      assert((not var_weight or *var_weight == *node.weight) and "Nodes of the same variable have different weights");
+      var_weight = node.weight;
+    }
 
     auto it = find_if(arrays.begin(), arrays.end(), [&var_id](const auto& array) { return array.first == var_id; });
     if (it == arrays.end()) {
@@ -334,6 +350,11 @@ tuple<Set, NodeWeight> create_set_of_nodes(const map<int, Node>& nodes, map<int,
     // its own, so different arrays stay as different pieces.
     array.compact();
     logging::sbg_log << "Defining array " << var_id << " " << elements << " -> " << array << endl;
+
+    int weight = weight_by_var[var_id].value_or(1);
+    if (weight != 1) {
+      weights.insert({array, weight});
+    }
 
     node_set = node_set.cup(array);
   }
@@ -533,7 +554,10 @@ tuple<Set, PWMap, PWMap, EdgeCost> create_graph_edges(const std::map<int, Node>&
               rhs_maps.insert(new_node_candidate_map);
               edge_set = edge_set.cup(edge_domain_set);
               max_value = max_value_copy;
-              costs.insert({edge_domain_set, var.cost});
+              // Cost 1 is the default value, there is no need to store it
+              if (var.cost != 1) {
+                costs.insert({edge_domain_set, var.cost});
+              }
             } else {
               logging::sbg_log << "ignoring it since it's a reflexive conexion" << endl;
             }
@@ -570,6 +594,8 @@ SBG::LIB::WeightedSBGraph create_sb_graph(const std::map<int, Node>& nodes, bool
 
   // Now, let's create a graph
   SBG::LIB::WeightedSBGraph graph(node_set, PWMap(), left_maps, right_maps, PWMap());  // This will be our graph
+  graph.set_node_weights(weights);
+  graph.set_edge_costs(costs);
 
   return graph;
 }

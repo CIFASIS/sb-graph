@@ -120,6 +120,25 @@ TEST(create_sb_graph, PartitionerTests)
                         exp_2d(1, -299, 1, 1), exp_2d(1, -398, 1, 0), exp_2d(1, -398, 1, 0)});
 }
 
+TEST(weights, PartitionerTests)
+{
+  auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name("weighted_two_nodes.json"));
+
+  // x -> [0:9] with weight 2, y -> [10:19] with weight 5
+  EXPECT_EQ(sb_graph.V(), Set(0, 1, 19));
+  const auto node_weights = sb_graph.get_node_weights();
+  EXPECT_EQ(node_weights.size(), 2);
+  EXPECT_EQ(sb_graph.get_node_weight(Set(0, 1, 9)), 2);
+  EXPECT_EQ(sb_graph.get_node_weight(Set(10, 1, 19)), 5);
+
+  // y[i] uses x[i] -> [20:29] and x[i-1] -> [30:38], both defined by node 1 with cost 2
+  EXPECT_EQ(sb_graph.E(), Set(20, 1, 38));
+  const auto edge_costs = sb_graph.get_edge_costs();
+  EXPECT_EQ(edge_costs.size(), 2);
+  EXPECT_EQ(sb_graph.get_edge_cost(Set(20, 1, 29)), 2);
+  EXPECT_EQ(sb_graph.get_edge_cost(Set(30, 1, 38)), 2);
+}
+
 TEST(initial_partition, PartitionerTests)
 {
   auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name("air_conditioners_1000.json"));

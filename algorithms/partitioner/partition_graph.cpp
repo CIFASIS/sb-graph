@@ -70,6 +70,20 @@ Set get_communication_edges(Set partition, const PWMap& map_1, const PWMap& map_
 //   return size;
 // }
 
+/// Logs the parts that are out of the bounds s <= w(P_i) <= s + r (see PartitionBounds). It may happen
+/// when nodes weigh more than one, since they are not split.
+[[maybe_unused]] void log_unbalanced_parts(const WeightedSBGraph& graph, const PartitionMap& partitions, unsigned number_of_partitions)
+{
+  const auto [s, r, max_weight] = get_partition_bounds(graph, number_of_partitions);
+  const NodeWeight node_weights = graph.get_node_weights();
+  for (size_t i = 0; i < partitions.size(); i++) {
+    const size_t weight = get_partition_size(partitions[i], node_weights);
+    if (weight < s or weight > s + r) {
+      logging::sbg_log << "Partition " << i << " weighs " << weight << ", out of [" << s << ", " << s + r << "]" << endl;
+    }
+  }
+}
+
 vector<PartitionMap> make_initial_partitions(SBG::LIB::WeightedSBGraph& graph, unsigned number_of_partitions,
                                              const InitialPartitionStrategy strategy)
 {
@@ -124,6 +138,9 @@ vector<PartitionMap> make_initial_partitions(SBG::LIB::WeightedSBGraph& graph, u
 
   for_each(partitions_sets.begin(), partitions_sets.end(), [&graph, number_of_partitions](PartitionMap& p) {
     logging::sbg_log << p << endl;
+#ifdef SBG_PARTITIONER_LOGGING
+    log_unbalanced_parts(graph, p, number_of_partitions);
+#endif
     if (sanity_check_enabled) {
       sanity_check(graph, p, number_of_partitions);
     }

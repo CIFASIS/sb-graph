@@ -31,6 +31,18 @@
 
 namespace sbg_partitioner {
 
+/// Bounds of a balanced partition into k parts. Being n = w(V) the weight of the nodes of the graph,
+/// n = s * k + r, and each part P_i should satisfy s <= w(P_i) <= s + r. Nodes are not split, so when they
+/// weigh more than one that may not be possible, and a part may be up to max_weight away from them.
+struct PartitionBounds
+{
+    size_t s;
+    size_t r;
+    size_t max_weight;
+};
+
+PartitionBounds get_partition_bounds(const SBG::LIB::WeightedSBGraph& graph, unsigned number_of_partitions);
+
 
 class PartitionStrategy
 {

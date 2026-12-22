@@ -18,13 +18,17 @@
 ******************************************************************************/
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <numeric>
 
 #include <algorithms/partitioner/build_sb_graph.hpp>
 #include <algorithms/partitioner/communication_cost.hpp>
 #include <algorithms/partitioner/kernighan_lin_partitioner.hpp>
 #include <algorithms/partitioner/partition_graph.hpp>
+#include <algorithms/partitioner/partition_strategy.hpp>
 
 /// @file parser_test.cpp
 ///
@@ -180,6 +184,100 @@ TEST(initial_partition, PartitionerTests)
   EXPECT_EQ(expected_distributed_pre_order_3, partition_3);
 
   sbg_partitioner::get_communication_cost().clear_communication_cache();
+}
+
+/// Weight of each part of the initial partition built by `strategy`. It also checks that the parts are
+/// disjoint and that their union is the set of nodes of the graph.
+static std::vector<size_t> initial_partition_weights(SBG::LIB::WeightedSBGraph& graph, unsigned number_of_partitions,
+                                                     sbg_partitioner::InitialPartitionStrategy strategy)
+{
+  constexpr bool enable_multithreading = false;
+  constexpr bool create_comm_cost = false;
+  auto partitions = sbg_partitioner::best_initial_partition(graph, number_of_partitions, strategy, enable_multithreading, create_comm_cost);
+  EXPECT_EQ(partitions.size(), number_of_partitions);
+
+  std::vector<size_t> weights;
+  Set all_nodes;
+  for (const auto& partition : partitions) {
+    Set nodes = sbg_partitioner::from_vector(partition);
+    EXPECT_TRUE(nodes.intersection(all_nodes).isEmpty());
+    all_nodes = all_nodes.cup(nodes);
+    weights.push_back(sbg_partitioner::get_node_size(nodes, graph.get_node_weights()));
+  }
+  EXPECT_EQ(all_nodes, graph.V());
+
+  return weights;
+}
+
+static const std::vector<sbg_partitioner::InitialPartitionStrategy> INITIAL_PARTITION_STRATEGIES = {
+    sbg_partitioner::InitialPartitionStrategy::DFS_DISTRIBUTIVE_PREORDER,
+    sbg_partitioner::InitialPartitionStrategy::DFS_DISTRIBUTIVE_POSTORDER, sbg_partitioner::InitialPartitionStrategy::DFS_GREEDY_PREORDER,
+    sbg_partitioner::InitialPartitionStrategy::DFS_GREEDY_POSTORDER};
+
+TEST(partition_bounds, PartitionerTests)
+{
+  // x: 10 nodes of weight 2, y: 10 nodes of weight 5, so n = 70
+  auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name("weighted_two_nodes.json"));
+
+  auto bounds = sbg_partitioner::get_partition_bounds(sb_graph, 4);
+  EXPECT_EQ(bounds.s, 17);
+  EXPECT_EQ(bounds.r, 2);
+  EXPECT_EQ(bounds.max_weight, 5);
+
+  bounds = sbg_partitioner::get_partition_bounds(sb_graph, 7);
+  EXPECT_EQ(bounds.s, 10);
+  EXPECT_EQ(bounds.r, 0);
+
+  // Without weights, n = |V|
+  auto unweighted_graph = sbg_partitioner::build_sb_graph(get_full_file_name("advection.json"));
+  bounds = sbg_partitioner::get_partition_bounds(unweighted_graph, 3);
+  EXPECT_EQ(bounds.s, 33);
+  EXPECT_EQ(bounds.r, 1);
+  EXPECT_EQ(bounds.max_weight, 1);
+}
+
+TEST(balanced_initial_partition, PartitionerTests)
+{
+  // Being n = w(V) = s * k + r, each part must weigh s <= w(P_i) <= s + r. When a node weighs more than one,
+  // that may not be possible since nodes are not split, so each part may be one node weight W away:
+  // s - W < w(P_i) <= s + max(r, W).
+  const std::vector<std::string> files = {"advection.json",          "advection2D.json",           "air_conditioners_1000.json",
+                                          "weighted_two_nodes.json", "weighted_partitioning.json", "weighted_heavy_nodes.json"};
+  for (const auto& file : files) {
+    auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name(file));
+    for (unsigned k : {2, 3, 4, 7, 8}) {
+      const auto [s, r, max_weight] = sbg_partitioner::get_partition_bounds(sb_graph, k);
+      for (auto strategy : INITIAL_PARTITION_STRATEGIES) {
+        const std::string label = file + ", k = " + std::to_string(k) + ", strategy " + std::to_string(strategy);
+        const auto weights = initial_partition_weights(sb_graph, k, strategy);
+        EXPECT_EQ(std::accumulate(weights.begin(), weights.end(), size_t(0)), s * k + r) << label;
+        for (size_t w : weights) {
+          if (max_weight == 1) {
+            EXPECT_GE(w, s) << label;
+            EXPECT_LE(w, s + r) << label;
+          } else {
+            EXPECT_GT(w + max_weight, s) << label;
+            EXPECT_LE(w, s + std::max(r, max_weight)) << label;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(balanced_initial_partition_heavy_nodes, PartitionerTests)
+{
+  // 19 nodes of weight 3, n = 57. No partition satisfies the strict bounds, since every part is a multiple of 3:
+  // k = 2: [28, 29], k = 3: [19, 19], k = 4: [14, 15]. The parts must be as close as possible to them.
+  auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name("weighted_heavy_nodes.json"));
+  const std::map<unsigned, std::vector<size_t>> expected = {{2, {27, 30}}, {3, {18, 18, 21}}, {4, {12, 15, 15, 15}}};
+  for (const auto& [k, expected_weights] : expected) {
+    for (auto strategy : INITIAL_PARTITION_STRATEGIES) {
+      auto weights = initial_partition_weights(sb_graph, k, strategy);
+      std::sort(weights.begin(), weights.end());
+      EXPECT_EQ(weights, expected_weights) << "k = " << k << ", strategy " << strategy;
+    }
+  }
 }
 
 static void test_partitioning(const std::string& filename, int number_of_partitions)

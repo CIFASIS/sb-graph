@@ -190,7 +190,8 @@ PartitionMap best_initial_partition(WeightedSBGraph& graph, unsigned number_of_p
     for (unsigned i = 0; i < number_of_partitions; i++) {
       best_communication_set = best_communication_set.cup(comm_cost->get_ec_by_partition_id(i));
     }
-    size_t best_communication_set_size = best_communication_set.cardinal();
+    const EdgeCost& edge_costs = graph.get_edge_costs();
+    size_t best_communication_cost = get_edge_set_cost(best_communication_set, edge_costs);
 
     for (size_t i = 1; i < partition_maps.size(); i++) {
       auto temp_intial_partitions = partition_maps[i];
@@ -201,9 +202,11 @@ PartitionMap best_initial_partition(WeightedSBGraph& graph, unsigned number_of_p
         temp_partition_comm = temp_partition_comm.cup(temp_comm_cost->get_ec_by_partition_id(i));
       }
 
-      size_t temp_intial_partitions_size = temp_partition_comm.cardinal();
+      size_t temp_communication_cost = get_edge_set_cost(temp_partition_comm, edge_costs);
 
-      if (temp_intial_partitions_size < best_communication_set_size) {
+      if (temp_communication_cost < best_communication_cost) {
+        best_communication_cost = temp_communication_cost;
+        best_communication_set = temp_partition_comm;
         comm_cost = move(temp_comm_cost);
         best_initial_partitions = move(partition_maps[i]);
       }

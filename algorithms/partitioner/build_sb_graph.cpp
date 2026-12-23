@@ -830,7 +830,7 @@ size_t get_partition_size(const vector<Set>& node, const NodeWeight& node_weight
 {
   size_t size = 0;
   for (const auto& set_piece : node) {
-    size += set_piece.cardinal();
+    size += get_node_size(set_piece, node_weight);
   }
 
   return size;
@@ -842,16 +842,13 @@ unsigned get_edge_set_cost(const MultiDimInter& edges, const EdgeCost& edge_cost
     return 0;
   }
 
-  int weight = get_set_cost(edges, edge_cost);  // currently, all edges have cost 1
-
-  unsigned acc = edges[0].end() - edges[0].begin() + 1;
-
-  for (size_t i = 1; i < edges.arity(); i++) {
-    auto interval = edges[i];
-    acc = acc * (interval.end() - interval.begin() + 1);
+  // Edges with cost 1 are not stored, so each edge counts 1 plus the extra cost of the stored ones it
+  // belongs to. It works even if the piece spans edge sets with different costs.
+  const Set edges_set = to_set(edges);
+  unsigned acc = edges.cardinal();
+  for (const auto& [cost_set, cost] : edge_cost) {
+    acc += edges_set.intersection(cost_set).cardinal() * (cost - 1);
   }
-
-  acc *= weight;
 
   return acc;
 }

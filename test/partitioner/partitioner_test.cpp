@@ -28,6 +28,7 @@
 #include <algorithms/partitioner/communication_cost.hpp>
 #include <algorithms/partitioner/kernighan_lin_partitioner.hpp>
 #include <algorithms/partitioner/partition_graph.hpp>
+#include <algorithms/partitioner/partition_metrics_api.hpp>
 #include <algorithms/partitioner/partition_strategy.hpp>
 
 /// @file parser_test.cpp
@@ -305,6 +306,82 @@ TEST(partitioning, PartitionerTests)
   test_partitioning(get_full_file_name("air_conditioners_1000.json"), 8);
 
   test_partitioning(get_full_file_name("air_conditioners_cont_4_1000.json"), 4);
+}
+
+TEST(best_initial_partition_by_cost, PartitionerTests)
+{
+  // Among the initial partitions, the best one is the cheapest by edge cost
+  constexpr bool enable_multithreading = false;
+  for (const std::string file : {"weighted_two_nodes.json", "weighted_partitioning.json", "weighted_heavy_nodes.json", "advection.json"}) {
+    auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name(file));
+    for (unsigned k : {2, 3, 4}) {
+      auto best =
+          sbg_partitioner::best_initial_partition(sb_graph, k, sbg_partitioner::InitialPartitionStrategy::ALL, enable_multithreading);
+      const int best_cost = sbg_partitioner::metrics::edge_cut(best, sb_graph);
+      sbg_partitioner::get_communication_cost().clear_communication_cache();
+
+      for (auto strategy : INITIAL_PARTITION_STRATEGIES) {
+        constexpr bool create_comm_cost = false;
+        auto partition = sbg_partitioner::best_initial_partition(sb_graph, k, strategy, enable_multithreading, create_comm_cost);
+        EXPECT_LE(best_cost, sbg_partitioner::metrics::edge_cut(partition, sb_graph)) << file << ", k = " << k << ", strategy " << strategy;
+      }
+    }
+  }
+}
+
+TEST(edge_set_cost, PartitionerTests)
+{
+  // Edges not stored cost 1
+  const EdgeCost edge_costs = {{Set(20, 1, 29), 2}, {Set(40, 1, 49), 7}};
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(), edge_costs), 0);
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(20, 1, 29), edge_costs), 20);
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(30, 1, 39), edge_costs), 10);
+
+  // A piece spanning edges with different costs counts each edge with its own cost
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(25, 1, 34), edge_costs), 5 * 2 + 5);
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(25, 1, 44), edge_costs), 5 * 2 + 10 + 5 * 7);
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(20, 1, 24).cup(Set(45, 1, 49)), edge_costs), 5 * 2 + 5 * 7);
+}
+
+/// Runs KL refinement on the initial partition built by `strategy`. Swapped nodes must weigh the same, so
+/// the weight of each partition does not change, and the cost of the edge cut must not increase.
+static void test_weighted_refinement(const std::string& filename, unsigned number_of_partitions,
+                                     sbg_partitioner::InitialPartitionStrategy strategy)
+{
+  const std::string label = filename + ", k = " + std::to_string(number_of_partitions) + ", strategy " + std::to_string(strategy);
+  auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name(filename));
+  constexpr bool enable_multithreading = false;
+  auto partitions = sbg_partitioner::best_initial_partition(sb_graph, number_of_partitions, strategy, enable_multithreading);
+
+  auto partition_weights = [&sb_graph](const PartitionMap& partitions) {
+    std::vector<size_t> weights;
+    for (const auto& partition : partitions) {
+      weights.push_back(sbg_partitioner::get_partition_size(partition, sb_graph.get_node_weights()));
+    }
+    return weights;
+  };
+  const auto initial_weights = partition_weights(partitions);
+  const int initial_edge_cut = sbg_partitioner::metrics::edge_cut(partitions, sb_graph);
+
+  sbg_partitioner::kl_sbg_imbalance_partitioner(sb_graph, partitions, 0.0, enable_multithreading);
+
+  sbg_partitioner::sanity_check(sb_graph, partitions, number_of_partitions);
+  EXPECT_EQ(partition_weights(partitions), initial_weights) << label;
+  EXPECT_LE(sbg_partitioner::metrics::edge_cut(partitions, sb_graph), initial_edge_cut) << label;
+
+  // clear cache after running it
+  sbg_partitioner::get_communication_cost().clear_communication_cache();
+}
+
+TEST(weighted_refinement, PartitionerTests)
+{
+  for (const std::string file : {"weighted_two_nodes.json", "weighted_partitioning.json", "weighted_heavy_nodes.json", "advection.json"}) {
+    for (unsigned k : {2, 3, 4}) {
+      for (auto strategy : INITIAL_PARTITION_STRATEGIES) {
+        test_weighted_refinement(file, k, strategy);
+      }
+    }
+  }
 }
 
 namespace {

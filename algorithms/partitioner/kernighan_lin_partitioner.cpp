@@ -19,6 +19,8 @@
 #include <cmath>
 #include <future>
 #include <limits>
+#include <numeric>
+#include <optional>
 #include <rapidjson/document.h>
 #include <rapidjson/writer.h>
 #include <unordered_map>
@@ -64,8 +66,25 @@ pair<size_t, size_t> compute_lmin_lmax(const WeightedSBGraph& graph, unsigned nu
   return make_pair(LMin, LMax);
 }
 
-GainObjectImbalance generate_gain_object(int a_idx, unsigned partition_a_id, Partition partition_a, int b_idx, unsigned partition_b_id,
-                                         Partition partition_b, ICommunicationCost& comm)
+/// Takes the first nodes of a and b such that both weigh the same, so swapping them keeps the weight
+/// of each partition. Each set lies in one array, so all its nodes weigh the same. The weight taken is the
+/// largest multiple of both node weights that fits in a and b; it is 0 (empty sets) if there is none.
+/// @return the nodes taken from a, from b, and their weight.
+tuple<Set, Set, size_t> cut_to_same_weight(const Set& a, const Set& b, const NodeWeight& node_weights)
+{
+  const size_t weight_a = get_set_cost(a, node_weights);
+  const size_t weight_b = get_set_cost(b, node_weights);
+  const size_t common_weight = lcm(weight_a, weight_b);
+  size_t size = min(a.cardinal() * weight_a, b.cardinal() * weight_b);
+  size -= size % common_weight;
+
+  return {cut_interval_by_dimension(a, node_weights, size).first, cut_interval_by_dimension(b, node_weights, size).first, size};
+}
+
+/// Gain of swapping the first nodes of a and b that weigh the same: the cost of the edges that stop
+/// being external minus the cost of the ones that become external.
+optional<GainObjectImbalance> generate_gain_object(const WeightedSBGraph& graph, int a_idx, unsigned partition_a_id, Partition partition_a,
+                                                   int b_idx, unsigned partition_b_id, Partition partition_b, ICommunicationCost& comm)
 {
   auto get_edges_by_set = [](const auto& set, auto fun) {
     auto comm_aff = Set();
@@ -76,12 +95,10 @@ GainObjectImbalance generate_gain_object(int a_idx, unsigned partition_a_id, Par
   };
 
   //   auto& comm = get_communication_cost();
-  auto set_a = partition_a.at(a_idx);
-  auto set_b = partition_b.at(b_idx);
-  if (set_a.cardinal() != set_b.cardinal()) {
-    unsigned size = min(set_b.cardinal(), set_a.cardinal());
-    set_a = cut_interval_by_dimension(set_a, {}, size).first;
-    set_b = cut_interval_by_dimension(set_b, {}, size).first;
+  auto [set_a, set_b, size] = cut_to_same_weight(partition_a.at(a_idx), partition_b.at(b_idx), graph.get_node_weights());
+  if (size == 0) {
+    // they cannot be swapped without unbalancing the partitions
+    return nullopt;
   }
 
   auto ic_a = get_edges_by_set(set_a, [&partition_a_id, &comm](const auto& sp) { return comm.get_ic_by_interval(partition_a_id, sp); });
@@ -99,14 +116,16 @@ GainObjectImbalance generate_gain_object(int a_idx, unsigned partition_a_id, Par
   auto ec_edges = ec_a.cup(ec_b).difference(ec_a.intersection(ec_b));  // disjointCup does not seem to be working
   auto ic_edges = ic_a.cup(ic_b);
 
-  int gain = ec_edges.cardinal() - ic_edges.cardinal();
-  return GainObjectImbalance(a_idx, b_idx, gain, ec_a, ic_a, set_a.cardinal(), ec_b, ic_b, set_b.cardinal());
+  const auto& edge_costs = graph.get_edge_costs();
+  int gain = int(get_edge_set_cost(ec_edges, edge_costs)) - int(get_edge_set_cost(ic_edges, edge_costs));
+  return GainObjectImbalance(a_idx, b_idx, gain, ec_a, ic_a, size, ec_b, ic_b, size);
 }
 
-pair<GainObjectImbalance, CostMatrixImbalance> generate_gain_matrix(const WeightedSBGraph& graph, ICommunicationCost& cost_matrix,
-                                                                    unsigned partition_a_id, Partition& partition_a,
-                                                                    unsigned partition_b_id, Partition& partition_b, unsigned LMin,
-                                                                    unsigned LMax)
+/// The max gain is nullopt if no pair of nodes can be swapped.
+pair<optional<GainObjectImbalance>, CostMatrixImbalance> generate_gain_matrix(const WeightedSBGraph& graph, ICommunicationCost& cost_matrix,
+                                                                              unsigned partition_a_id, Partition& partition_a,
+                                                                              unsigned partition_b_id, Partition& partition_b,
+                                                                              unsigned LMin, unsigned LMax)
 {
   SBG::Util::Internal::TimeProfiler profiler("generate_gain_matrix");
   // create the max_gain object with a dummy initialization, any gain will be greater than -infinity
@@ -115,8 +134,11 @@ pair<GainObjectImbalance, CostMatrixImbalance> generate_gain_matrix(const Weight
 
   for (size_t i = 0; i < partition_a.size(); i++) {
     for (size_t j = 0; j < partition_b.size(); j++) {
-      auto gain_obj = generate_gain_object(i, partition_a_id, partition_a, j, partition_b_id, partition_b, get_communication_cost());
-      local_cost_matrix.push_back(move(gain_obj));
+      auto gain_obj = generate_gain_object(graph, i, partition_a_id, partition_a, j, partition_b_id, partition_b, get_communication_cost());
+      if (not gain_obj) {
+        continue;
+      }
+      local_cost_matrix.push_back(move(*gain_obj));
 
       if ((not max_gain) or local_cost_matrix.back().gain > max_gain->gain) {
         max_gain = local_cost_matrix.back();
@@ -124,9 +146,7 @@ pair<GainObjectImbalance, CostMatrixImbalance> generate_gain_matrix(const Weight
     }
   }
 
-  assert(max_gain);
-
-  return {*max_gain, local_cost_matrix};
+  return {max_gain, local_cost_matrix};
 }
 
 // Partition a and b (A_c and B_c in the definition) are the remining nodes to be visited, not the actual partitions
@@ -265,16 +285,16 @@ GainObjectImbalance update_diff(CostMatrixImbalance& cost_matrix, const Partitio
 
   // using a reference to copy the element only once when returning
   optional<GainObjectImbalance> max_gain_object = nullopt;
+  const EdgeCost edge_costs = graph.get_edge_costs();
   for (auto g : cost_matrix) {
     if (((not node_a_fully_used) and g.a_idx == gain_object.a_idx) or ((not node_b_fully_used) and g.b_idx == gain_object.b_idx)) {
       // node a was not fully used so we need to update ec and ic
 
-      auto set_a = remaining_partition_a.at(g.a_idx);
-      auto set_b = remaining_partition_b.at(g.b_idx);
-      if (set_a.cardinal() != set_b.cardinal()) {
-        size_t size = min(set_a.cardinal(), set_b.cardinal());
-        set_a = cut_interval_by_dimension(set_a, graph.get_node_weights(), size).first;
-        set_b = cut_interval_by_dimension(set_b, graph.get_node_weights(), size).first;
+      auto [set_a, set_b, size] =
+          cut_to_same_weight(remaining_partition_a.at(g.a_idx), remaining_partition_b.at(g.b_idx), graph.get_node_weights());
+      if (size == 0) {
+        // what is left of them cannot be swapped without unbalancing the partitions
+        continue;
       }
 
       auto ic_a = get_set_comm(set_a, graph).intersection(ic_part_a);
@@ -286,8 +306,8 @@ GainObjectImbalance update_diff(CostMatrixImbalance& cost_matrix, const Partitio
       auto ec_edges = ec_a.cup(ec_b).difference(ec_a.intersection(ec_b));  // disjointCup does not seem to be working
       auto ic_edges = ic_a.cup(ic_b);
 
-      int gain = ec_edges.cardinal() - ic_edges.cardinal();
-      g = GainObjectImbalance(g.a_idx, g.b_idx, gain, ec_a, ic_a, set_a.cardinal(), ec_b, ic_b, set_b.cardinal());
+      int gain = int(get_edge_set_cost(ec_edges, edge_costs)) - int(get_edge_set_cost(ic_edges, edge_costs));
+      g = GainObjectImbalance(g.a_idx, g.b_idx, gain, ec_a, ic_a, size, ec_b, ic_b, size);
       new_cost_matrix.push_back(move(g));
       if ((not max_gain_object) or new_cost_matrix.back().gain > max_gain_object->gain) {
         max_gain_object = new_cost_matrix.back();
@@ -325,7 +345,7 @@ GainObjectImbalance update_diff(CostMatrixImbalance& cost_matrix, const Partitio
     g.ic_nodes_b = g.ic_nodes_b.difference(comm_aff_b).cup(comm_b.intersection(comm_aff_a));
 
     auto ec_nodes = g.ec_nodes_a.cup(g.ec_nodes_b).difference(g.ec_nodes_a.intersection(g.ec_nodes_b));
-    g.gain = ec_nodes.cardinal() - g.ic_nodes_a.cup(g.ic_nodes_b).cardinal();
+    g.gain = int(get_edge_set_cost(ec_nodes, edge_costs)) - int(get_edge_set_cost(g.ic_nodes_a.cup(g.ic_nodes_b), edge_costs));
 
     new_cost_matrix.push_back(move(g));
 
@@ -395,7 +415,12 @@ int kl_sbg_imbalance(const WeightedSBGraph& graph, ICommunicationCost& cost_matr
   Set b_v;
   const auto node_weights = graph.get_node_weights();
 
-  auto [g, gm] = generate_gain_matrix(graph, cost_matrix, partition_a_id, partition_a, partition_b_id, partition_b, LMin, LMax);
+  auto [max_gain, gm] = generate_gain_matrix(graph, cost_matrix, partition_a_id, partition_a, partition_b_id, partition_b, LMin, LMax);
+  if (not max_gain) {
+    logging::sbg_log << "No nodes of " << partition_a << " and " << partition_b << " weigh the same, nothing to swap" << endl;
+    return 0;
+  }
+  GainObjectImbalance g = move(*max_gain);
 
   auto& comm = get_communication_cost();
   auto ic_a = get_part_internal_comm(from_vector(partition_a), graph);
@@ -407,7 +432,7 @@ int kl_sbg_imbalance(const WeightedSBGraph& graph, ICommunicationCost& cost_matr
 #endif
 
 #if TEST_EDGE_CUT
-  int prev_edge_cut = get_me_edgecut(partition_a, partition_b, graph).cardinal();
+  int prev_edge_cut = get_edge_set_cost(get_me_edgecut(partition_a, partition_b, graph), graph.get_edge_costs());
   logging::sbg_log << "previous edge cut: " << prev_edge_cut << "\nparts: " << partition_a << " , " << partition_b << endl;
 #endif
 
@@ -464,7 +489,7 @@ int kl_sbg_imbalance(const WeightedSBGraph& graph, ICommunicationCost& cost_matr
       for_each(partition_b_set.begin(), partition_b_set.end(),
                [&temp_partition_b](auto s) { temp_partition_b.push_back(key.createSet(OrderedSet(s))); });
 
-      int current_edge_cut = get_me_edgecut(temp_partition_a, temp_partition_b, graph).cardinal();
+      int current_edge_cut = get_edge_set_cost(get_me_edgecut(temp_partition_a, temp_partition_b, graph), graph.get_edge_costs());
       int expected_gain = prev_edge_cut - current_edge_cut;
       if (expected_gain != par_sum) {
         cout << "we expect " << expected_gain /*<< " from " << prev_edge_cut << " and " << current_edge_cut*/ << " but we get " << par_sum

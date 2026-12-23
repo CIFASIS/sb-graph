@@ -17,15 +17,19 @@
 
 ******************************************************************************/
 
-#include <cstdlib>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <numeric>
 
 #include <algorithms/partitioner/build_sb_graph.hpp>
 #include <algorithms/partitioner/communication_cost.hpp>
 #include <algorithms/partitioner/kernighan_lin_partitioner.hpp>
 #include <algorithms/partitioner/partition_graph.hpp>
+#include <algorithms/partitioner/partition_metrics_api.hpp>
+#include <algorithms/partitioner/partition_strategy.hpp>
 
 /// @file parser_test.cpp
 ///
@@ -104,6 +108,40 @@ TEST(create_sb_graph, PartitionerTests)
   test_create_sb_graph(get_full_file_name("advection.json"), {Set(0, 1, 0), Set(1, 1, 99)}, {Set(100, 1, 100), Set(101, 1, 198)},
                        {Expression(Rational(0), 0), Expression(Rational(1), -100)}, {Set(100, 1, 100), Set(101, 1, 198)},
                        {Expression(Rational(1), -99), Expression(Rational(1), -99)});
+
+  // 2D: the four nodes define the same variable u, so they are flattened to the same array
+  // u[1:100]x[1:100]. Every dimension is shifted so it begins in 0 (input is 1-based).
+  auto box = [](Int lo_0, Int hi_0, Int lo_1, Int hi_1) { return Set(lo_0, 1, hi_0).cartesianProduct(Set(lo_1, 1, hi_1)); };
+  auto exp_2d = [](Int slope_0, Int offset_0, Int slope_1, Int offset_1) {
+    return Expression(Rational(slope_0), offset_0).cartesianProduct(Expression(Rational(slope_1), offset_1));
+  };
+  const std::vector<Set> advection_2D_edges = {box(100, 100, 0, 0), box(101, 198, 0, 0),  box(199, 199, 0, 0),  box(200, 200, 1, 98),
+                                               box(201, 299, 0, 0), box(300, 398, 1, 98), box(399, 399, 1, 99), box(400, 497, 1, 99)};
+  test_create_sb_graph(get_full_file_name("advection2D.json"), {box(0, 99, 0, 99)}, advection_2D_edges,
+                       {exp_2d(0, 0, 0, 0), exp_2d(1, -100, 0, 0), exp_2d(0, 0, 0, 0), exp_2d(0, 0, 1, 0), exp_2d(1, -200, 0, 0),
+                        exp_2d(1, -299, 1, 0), exp_2d(0, 0, 1, 0), exp_2d(1, -399, 1, 0)},
+                       advection_2D_edges,
+                       {exp_2d(1, -99, 0, 0), exp_2d(1, -99, 0, 0), exp_2d(0, 0, 1, 1), exp_2d(0, 0, 1, 1), exp_2d(1, -200, 1, 1),
+                        exp_2d(1, -299, 1, 1), exp_2d(1, -398, 1, 0), exp_2d(1, -398, 1, 0)});
+}
+
+TEST(weights, PartitionerTests)
+{
+  auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name("weighted_two_nodes.json"));
+
+  // x -> [0:9] with weight 2, y -> [10:19] with weight 5
+  EXPECT_EQ(sb_graph.V(), Set(0, 1, 19));
+  const auto node_weights = sb_graph.get_node_weights();
+  EXPECT_EQ(node_weights.size(), 2);
+  EXPECT_EQ(sb_graph.get_node_weight(Set(0, 1, 9)), 2);
+  EXPECT_EQ(sb_graph.get_node_weight(Set(10, 1, 19)), 5);
+
+  // y[i] uses x[i] -> [20:29] and x[i-1] -> [30:38], both defined by node 1 with cost 2
+  EXPECT_EQ(sb_graph.E(), Set(20, 1, 38));
+  const auto edge_costs = sb_graph.get_edge_costs();
+  EXPECT_EQ(edge_costs.size(), 2);
+  EXPECT_EQ(sb_graph.get_edge_cost(Set(20, 1, 29)), 2);
+  EXPECT_EQ(sb_graph.get_edge_cost(Set(30, 1, 38)), 2);
 }
 
 TEST(initial_partition, PartitionerTests)
@@ -149,6 +187,100 @@ TEST(initial_partition, PartitionerTests)
   sbg_partitioner::get_communication_cost().clear_communication_cache();
 }
 
+/// Weight of each part of the initial partition built by `strategy`. It also checks that the parts are
+/// disjoint and that their union is the set of nodes of the graph.
+static std::vector<size_t> initial_partition_weights(SBG::LIB::WeightedSBGraph& graph, unsigned number_of_partitions,
+                                                     sbg_partitioner::InitialPartitionStrategy strategy)
+{
+  constexpr bool enable_multithreading = false;
+  constexpr bool create_comm_cost = false;
+  auto partitions = sbg_partitioner::best_initial_partition(graph, number_of_partitions, strategy, enable_multithreading, create_comm_cost);
+  EXPECT_EQ(partitions.size(), number_of_partitions);
+
+  std::vector<size_t> weights;
+  Set all_nodes;
+  for (const auto& partition : partitions) {
+    Set nodes = sbg_partitioner::from_vector(partition);
+    EXPECT_TRUE(nodes.intersection(all_nodes).isEmpty());
+    all_nodes = all_nodes.cup(nodes);
+    weights.push_back(sbg_partitioner::get_node_size(nodes, graph.get_node_weights()));
+  }
+  EXPECT_EQ(all_nodes, graph.V());
+
+  return weights;
+}
+
+static const std::vector<sbg_partitioner::InitialPartitionStrategy> INITIAL_PARTITION_STRATEGIES = {
+    sbg_partitioner::InitialPartitionStrategy::DFS_DISTRIBUTIVE_PREORDER,
+    sbg_partitioner::InitialPartitionStrategy::DFS_DISTRIBUTIVE_POSTORDER, sbg_partitioner::InitialPartitionStrategy::DFS_GREEDY_PREORDER,
+    sbg_partitioner::InitialPartitionStrategy::DFS_GREEDY_POSTORDER};
+
+TEST(partition_bounds, PartitionerTests)
+{
+  // x: 10 nodes of weight 2, y: 10 nodes of weight 5, so n = 70
+  auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name("weighted_two_nodes.json"));
+
+  auto bounds = sbg_partitioner::get_partition_bounds(sb_graph, 4);
+  EXPECT_EQ(bounds.s, 17);
+  EXPECT_EQ(bounds.r, 2);
+  EXPECT_EQ(bounds.max_weight, 5);
+
+  bounds = sbg_partitioner::get_partition_bounds(sb_graph, 7);
+  EXPECT_EQ(bounds.s, 10);
+  EXPECT_EQ(bounds.r, 0);
+
+  // Without weights, n = |V|
+  auto unweighted_graph = sbg_partitioner::build_sb_graph(get_full_file_name("advection.json"));
+  bounds = sbg_partitioner::get_partition_bounds(unweighted_graph, 3);
+  EXPECT_EQ(bounds.s, 33);
+  EXPECT_EQ(bounds.r, 1);
+  EXPECT_EQ(bounds.max_weight, 1);
+}
+
+TEST(balanced_initial_partition, PartitionerTests)
+{
+  // Being n = w(V) = s * k + r, each part must weigh s <= w(P_i) <= s + r. When a node weighs more than one,
+  // that may not be possible since nodes are not split, so each part may be one node weight W away:
+  // s - W < w(P_i) <= s + max(r, W).
+  const std::vector<std::string> files = {"advection.json",          "advection2D.json",           "air_conditioners_1000.json",
+                                          "weighted_two_nodes.json", "weighted_partitioning.json", "weighted_heavy_nodes.json"};
+  for (const auto& file : files) {
+    auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name(file));
+    for (unsigned k : {2, 3, 4, 7, 8}) {
+      const auto [s, r, max_weight] = sbg_partitioner::get_partition_bounds(sb_graph, k);
+      for (auto strategy : INITIAL_PARTITION_STRATEGIES) {
+        const std::string label = file + ", k = " + std::to_string(k) + ", strategy " + std::to_string(strategy);
+        const auto weights = initial_partition_weights(sb_graph, k, strategy);
+        EXPECT_EQ(std::accumulate(weights.begin(), weights.end(), size_t(0)), s * k + r) << label;
+        for (size_t w : weights) {
+          if (max_weight == 1) {
+            EXPECT_GE(w, s) << label;
+            EXPECT_LE(w, s + r) << label;
+          } else {
+            EXPECT_GT(w + max_weight, s) << label;
+            EXPECT_LE(w, s + std::max(r, max_weight)) << label;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(balanced_initial_partition_heavy_nodes, PartitionerTests)
+{
+  // 19 nodes of weight 3, n = 57. No partition satisfies the strict bounds, since every part is a multiple of 3:
+  // k = 2: [28, 29], k = 3: [19, 19], k = 4: [14, 15]. The parts must be as close as possible to them.
+  auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name("weighted_heavy_nodes.json"));
+  const std::map<unsigned, std::vector<size_t>> expected = {{2, {27, 30}}, {3, {18, 18, 21}}, {4, {12, 15, 15, 15}}};
+  for (const auto& [k, expected_weights] : expected) {
+    for (auto strategy : INITIAL_PARTITION_STRATEGIES) {
+      auto weights = initial_partition_weights(sb_graph, k, strategy);
+      std::sort(weights.begin(), weights.end());
+      EXPECT_EQ(weights, expected_weights) << "k = " << k << ", strategy " << strategy;
+    }
+  }
+}
+
 static void test_partitioning(const std::string& filename, int number_of_partitions)
 {
   auto sb_graph = sbg_partitioner::build_sb_graph(filename);
@@ -174,6 +306,82 @@ TEST(partitioning, PartitionerTests)
   test_partitioning(get_full_file_name("air_conditioners_1000.json"), 8);
 
   test_partitioning(get_full_file_name("air_conditioners_cont_4_1000.json"), 4);
+}
+
+TEST(best_initial_partition_by_cost, PartitionerTests)
+{
+  // Among the initial partitions, the best one is the cheapest by edge cost
+  constexpr bool enable_multithreading = false;
+  for (const std::string file : {"weighted_two_nodes.json", "weighted_partitioning.json", "weighted_heavy_nodes.json", "advection.json"}) {
+    auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name(file));
+    for (unsigned k : {2, 3, 4}) {
+      auto best =
+          sbg_partitioner::best_initial_partition(sb_graph, k, sbg_partitioner::InitialPartitionStrategy::ALL, enable_multithreading);
+      const int best_cost = sbg_partitioner::metrics::edge_cut(best, sb_graph);
+      sbg_partitioner::get_communication_cost().clear_communication_cache();
+
+      for (auto strategy : INITIAL_PARTITION_STRATEGIES) {
+        constexpr bool create_comm_cost = false;
+        auto partition = sbg_partitioner::best_initial_partition(sb_graph, k, strategy, enable_multithreading, create_comm_cost);
+        EXPECT_LE(best_cost, sbg_partitioner::metrics::edge_cut(partition, sb_graph)) << file << ", k = " << k << ", strategy " << strategy;
+      }
+    }
+  }
+}
+
+TEST(edge_set_cost, PartitionerTests)
+{
+  // Edges not stored cost 1
+  const EdgeCost edge_costs = {{Set(20, 1, 29), 2}, {Set(40, 1, 49), 7}};
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(), edge_costs), 0);
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(20, 1, 29), edge_costs), 20);
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(30, 1, 39), edge_costs), 10);
+
+  // A piece spanning edges with different costs counts each edge with its own cost
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(25, 1, 34), edge_costs), 5 * 2 + 5);
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(25, 1, 44), edge_costs), 5 * 2 + 10 + 5 * 7);
+  EXPECT_EQ(sbg_partitioner::get_edge_set_cost(Set(20, 1, 24).cup(Set(45, 1, 49)), edge_costs), 5 * 2 + 5 * 7);
+}
+
+/// Runs KL refinement on the initial partition built by `strategy`. Swapped nodes must weigh the same, so
+/// the weight of each partition does not change, and the cost of the edge cut must not increase.
+static void test_weighted_refinement(const std::string& filename, unsigned number_of_partitions,
+                                     sbg_partitioner::InitialPartitionStrategy strategy)
+{
+  const std::string label = filename + ", k = " + std::to_string(number_of_partitions) + ", strategy " + std::to_string(strategy);
+  auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name(filename));
+  constexpr bool enable_multithreading = false;
+  auto partitions = sbg_partitioner::best_initial_partition(sb_graph, number_of_partitions, strategy, enable_multithreading);
+
+  auto partition_weights = [&sb_graph](const PartitionMap& partitions) {
+    std::vector<size_t> weights;
+    for (const auto& partition : partitions) {
+      weights.push_back(sbg_partitioner::get_partition_size(partition, sb_graph.get_node_weights()));
+    }
+    return weights;
+  };
+  const auto initial_weights = partition_weights(partitions);
+  const int initial_edge_cut = sbg_partitioner::metrics::edge_cut(partitions, sb_graph);
+
+  sbg_partitioner::kl_sbg_imbalance_partitioner(sb_graph, partitions, 0.0, enable_multithreading);
+
+  sbg_partitioner::sanity_check(sb_graph, partitions, number_of_partitions);
+  EXPECT_EQ(partition_weights(partitions), initial_weights) << label;
+  EXPECT_LE(sbg_partitioner::metrics::edge_cut(partitions, sb_graph), initial_edge_cut) << label;
+
+  // clear cache after running it
+  sbg_partitioner::get_communication_cost().clear_communication_cache();
+}
+
+TEST(weighted_refinement, PartitionerTests)
+{
+  for (const std::string file : {"weighted_two_nodes.json", "weighted_partitioning.json", "weighted_heavy_nodes.json", "advection.json"}) {
+    for (unsigned k : {2, 3, 4}) {
+      for (auto strategy : INITIAL_PARTITION_STRATEGIES) {
+        test_weighted_refinement(file, k, strategy);
+      }
+    }
+  }
 }
 
 namespace {
@@ -241,93 +449,3 @@ TEST(cut_interval_by_dimension, PartitionerTests)
   check_cut(input_edge, input_edge.cardinal(), input_edge, Set(), "size==cardinal");
   check_cut(input_edge, input_edge.cardinal() + 42, input_edge, Set(), "size>cardinal");
 }
-
-// TEST(DISABLED_test_adjacency_matrix, PartitionerTests)
-// {
-//     std::array<std::string, 3> files = { "air_conditioners_1000.json", "air_conditioners_cont_4_1000.json", "advection.json" };
-
-//     for (const auto& f : files) {
-//         // clear communication cache
-//         sbg_partitioner::get_communication_cost().clear_communication_cache();
-
-//         auto sb_graph = sbg_partitioner::build_sb_graph(get_full_file_name(f), false);
-
-//         auto injective_conn = sbg_partitioner::split_sets_according_to_relations(sb_graph);
-
-//         sbg_partitioner::using_cc::SetPointers sorted_nodes = {};
-//         unsigned index = 0;
-//         for (const auto& s : injective_conn) {
-//             sorted_nodes.push_back(sbg_partitioner::using_cc::SetPointer(index++, s, 0, s.cardinal()));
-//         }
-
-//         sbg_partitioner::CommunicationCostCC comm_cc(sb_graph, sorted_nodes);
-
-//         for (size_t i = 0; i < sorted_nodes.size(); i++) {
-//             const auto& s1 = sorted_nodes.at(i);
-//             for (size_t j = i + 1; j < sorted_nodes.size(); j++) {
-//                 const auto& s2 = sorted_nodes.at(j);
-
-//                 auto comm = comm_cc.get_communication(s1.index, s2.index);
-//                 if (comm > 0) {
-//                     EXPECT_EQ(s1.set_piece.cardinal(), s2.set_piece.cardinal());
-//                 }
-//             }
-//         }
-
-//         std::vector<sbg_partitioner::using_cc::SetPointers> sorted_partitions;
-//         auto new_graph = SBG::LIB::WeightedSBGraph(
-//             injective_conn,
-//             sb_graph.Vmap(),
-//             sb_graph.map1(),
-//             sb_graph.map2(),
-//             sb_graph.Emap(),
-//             sb_graph.subEmap()
-//         );
-
-//         auto non_sorted_partitions = sbg_partitioner::best_initial_partition(new_graph, 2,
-//         sbg_partitioner::InitialPartitionStrategy::ALL, false);
-
-//         for (const auto& partition : non_sorted_partitions) {
-//             sorted_partitions.emplace_back();
-//             for (const auto& v : partition) {
-//                 for (const auto& n : sorted_nodes) {
-//                     if (not v.intersection(n.set_piece).isEmpty()) {
-//                         size_t offset = v.begin()[0].begin() - n.set_piece.begin()[0].begin();
-//                         sorted_partitions.back().emplace_back(n.index, n.set_piece, offset, v.cardinal());
-//                     }
-//                 }
-//             }
-//         }
-
-//         auto comm = sbg_partitioner::CommunicationCost(new_graph, non_sorted_partitions);
-//         for (size_t i = 0; i < sorted_partitions.size(); i++) {
-//             const auto p1 = sorted_partitions.at(i);
-//             for (const auto& s1 : p1) {
-//                 auto common_edges = comm.get_ec_by_interval(i, s1.set_piece);
-//                 common_edges = common_edges.cup(comm.get_ic_by_interval(i, s1.set_piece));
-//                 auto comm_number = comm_cc.get_communication(s1.index);
-
-//                 EXPECT_EQ(common_edges.cardinal(), comm_number);
-//             }
-//         }
-
-//         for (size_t i = 0; i < sorted_partitions.size(); i++) {
-//             const auto p1 = sorted_partitions.at(i);
-//             for (size_t j = i + 1; j < sorted_partitions.size(); j++) {
-//                 const auto p2 = sorted_partitions.at(j);
-//                 for (const auto& s1 : p1) {
-//                     for (const auto& s2 : p2) {
-//                         if (s1.index == s2.index) { continue; }
-//                         auto edges_1 = comm.get_set_piece_edges(s1.set_piece);
-//                         auto edges_2 = comm.get_set_piece_edges(s2.set_piece);
-//                         auto edges = edges_1.intersection(edges_2);
-//                         auto comm_number = comm_cc.get_communication(s1.index, s2.index);
-
-//                         EXPECT_EQ(edges.cardinal(), comm_number);
-//                     }
-//                 }
-//             }
-//         }
-//     }
-// }
-/// @}

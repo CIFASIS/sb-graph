@@ -224,11 +224,6 @@ void GraphPartitioner::readGraphFromJson()
 
     // sbg_graph.reset(new SBG::LIB::WeightedSBGraph(temp_sbg_graph));
 
-  } else if (_name.find("advection2D") != std::string::npos) {
-    std::cout << "Creating graph for air conditioners with controller" << std::endl;
-    auto size = get_air_conditioners_controller_size(_name);
-    auto temp_sbg_graph = sbg_partitioner::create_advection2D_graph(size);
-    sbg_graph.reset(new SBG::LIB::WeightedSBGraph(temp_sbg_graph));
   } else {
     std::cout << "Creating graph from file " << _name << std::endl;
     auto temp_sbg_graph = sbg_partitioner::build_sb_graph(_name);

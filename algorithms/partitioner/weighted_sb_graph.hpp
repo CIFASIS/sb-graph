@@ -21,7 +21,7 @@
 #include <map>
 #include <iostream>
 
-#include <sbgraph/sbg/sbg.hpp>
+#include <sbgraph/sbg/pw_map.hpp>
 #include <sbgraph/sbg/set.hpp>
 
 namespace SBG {
@@ -38,7 +38,7 @@ using EdgeCost = std::map<Set, unsigned, setCompare>;
 
 using NodeWeight = std::map<Set, int, setCompare>;
 
-class WeightedSBGraph : public SBG
+class WeightedSBGraph
 {
 public:
     WeightedSBGraph(WeightedSBGraph& graph);
@@ -54,6 +54,33 @@ public:
     WeightedSBGraph operator=(WeightedSBGraph&& other) = delete;
 
     ~WeightedSBGraph();
+
+    const Set& V() const;
+
+    const PWMap& Vmap() const;
+
+    const Set& E() const;
+
+    const PWMap& map1() const;
+
+    const PWMap& map2() const;
+
+    const PWMap& Emap() const;
+
+    void set_V(const Set& V);
+
+    void set_Vmap(const PWMap& Vmap);
+
+    void set_E(const Set& E);
+
+    /// Also updates E = dom(map1) ∩ dom(map2).
+    void set_map1(const PWMap& map1);
+
+    /// Also updates E = dom(map1) ∩ dom(map2).
+    void set_map2(const PWMap& map2);
+
+    void set_Emap(const PWMap& Emap);
+
 
     void set_node_weights(NodeWeight& node_weights);
 
@@ -73,6 +100,18 @@ public:
     unsigned get_edge_cost(const Set& edge_set) const;
 
 private:
+    Set _V;
+
+    PWMap _Vmap;
+
+    Set _E;
+
+    PWMap _map1;
+
+    PWMap _map2;
+
+    PWMap _Emap;
+
     NodeWeight _node_weights;
 
     EdgeCost _edge_costs;

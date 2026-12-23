@@ -4,7 +4,7 @@ import subprocess
 
 def get_files():
     return subprocess.check_output(['git', 'diff-index','--cached',
-                                    '--name-only', 'HEAD']).split()
+                                    '--name-only', '--diff-filter=d', 'HEAD']).split()
 
 def apply_code_style():
     files = filter(lambda x: x.find(b'tests/system/gt_data') == -1, get_files())

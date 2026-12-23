@@ -20,6 +20,7 @@
 #include <cassert>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <list>
 #include <map>
 #include <optional>
@@ -100,12 +101,12 @@ std::ostream& operator<<(std::ostream& os, const Var& var)
 
 struct Node {
   int id;
-  int weight;
+  optional<int> weight;  // weight of the variable it defines, unset if the input does not give it
   vector<pair<int, int>> intervals;
   vector<Var> rhs;
   vector<Var> lhs;
 
-  Node(int id, int weight, vector<pair<int, int>>&& intervals, vector<Var>&& rhs, vector<Var>&& lhs)
+  Node(int id, optional<int> weight, vector<pair<int, int>>&& intervals, vector<Var>&& rhs, vector<Var>&& lhs)
       : id(id), weight(weight), intervals(intervals), rhs(rhs), lhs(lhs)
   {
   }
@@ -115,7 +116,13 @@ struct Node {
 {
   os << "id: \"" << node.id << "\" " << endl;
 
-  os << "weight: " << node.weight << endl;
+  os << "weight: ";
+  if (node.weight) {
+    os << *node.weight;
+  } else {
+    os << "-";
+  }
+  os << endl;
 
   os << "intervals: ";
   for (const auto& interval : node.intervals) {
@@ -191,7 +198,7 @@ map<int, Node> create_node_objects_from_json(const Document& document)
     assert(node.HasMember("id") and node["id"].IsInt());
     unsigned id = node["id"].GetInt();
 
-    int node_weight = 1;  // default value
+    optional<int> node_weight;  // unset, the weight of its variable is resolved when creating the set of nodes
     if (node.HasMember("weight")) {
       assert(node["weight"].IsInt());
       node_weight = node["weight"].GetInt();
@@ -229,47 +236,127 @@ map<int, Node> create_node_objects_from_json(const Document& document)
   return nodes;
 }
 
-/// Creates a set of nodes, taking into accout the offset of each one to avoid collisions.
-tuple<Set, NodeWeight> create_set_of_nodes(const map<int, Node>& nodes, map<int, int>& node_offsets, int& max_value)
+/// Returns the linear expressions (one per dimension) of a variable
+ExpressionImpl get_var_expression(const Var& var)
+{
+  ExpressionImpl exp;
+  for (const auto& [slope, offset] : var.exps) {
+    exp.push_back(LinearExpr(Rational(slope, 1), Rational(offset, 1)));
+  }
+
+  return exp;
+}
+
+template <typename Set>
+Set get_node_domain(Node node)
 {
   SetAccessKey key = SetAccess::key();
+  // Domain of the node candidate
+  MultiDimInter node_set_piece;
+  for (const auto& node_interval : node.intervals) {
+    Interval interval(node_interval.first, 1, node_interval.second);
+    node_set_piece.emplaceBack(interval);
+  }
+  Set node_intervals = key.createSet(OrderedSet(node_set_piece));
+
+  return node_intervals;
+}
+
+/// Returns the elements of the variable array defined by a node, that is, the image of its
+/// first left hand side variable expression.
+Set get_lhs_image(const Node& node) { return Map(get_node_domain<Set>(node), to_expression(get_var_expression(node.lhs[0]))).image(); }
+
+/// Returns the minimum and maximum values of the dimension `dim` among all pieces of `set`
+pair<Int, Int> get_dimension_bounds(const Set& set, size_t dim)
+{
+  SetAccessKey key = SetAccess::key();
+
+  Int min_value = numeric_limits<Int>::max();
+  Int max_value = numeric_limits<Int>::min();
+  for (const MultiDimInter& piece : key.pieces(get<OrderedSet>(key.impl(set)))) {
+    min_value = min(min_value, piece[dim].begin());
+    max_value = max(max_value, piece[dim].end());
+  }
+
+  return {min_value, max_value};
+}
+
+/// Creates a set of nodes, taking into accout the offset of each one to avoid collisions.
+/// Nodes are grouped by the id of their first left hand side variable: nodes defining the same
+/// variable belong to the same array, so they are flattened to the same set of intervals (the
+/// image of their left hand side expressions). Only the first dimension is shifted per array:
+/// two boxes that are disjoint in one dimension are disjoint. The other dimensions are shifted by
+/// the same amount for every array (dimension_offsets), so they begin in 0 and keep their relative
+/// positions.
+/// The weight belongs to the variable: nodes of the same variable without weight take the one given
+/// by the others, and if none gives it, it is 1. Arrays with weight 1 are not stored, since it is
+/// the default value.
+tuple<Set, NodeWeight> create_set_of_nodes(const map<int, Node>& nodes, map<int, int>& node_offsets, vector<int>& dimension_offsets,
+                                           int& max_value)
+{
+  // Group nodes by variable, keeping the order in which variables appear
+  vector<pair<string, Set>> arrays;          // variable id and its elements
+  map<string, vector<int>> nodes_by_var;     // node ids of each variable
+  map<string, optional<int>> weight_by_var;  // weight of each variable
+  for (const auto& [id, node] : nodes) {
+    const string& var_id = node.lhs[0].id;
+    Set image = get_lhs_image(node);
+
+    if (node.weight) {
+      optional<int>& var_weight = weight_by_var[var_id];
+      assert((not var_weight or *var_weight == *node.weight) and "Nodes of the same variable have different weights");
+      var_weight = node.weight;
+    }
+
+    auto it = find_if(arrays.begin(), arrays.end(), [&var_id](const auto& array) { return array.first == var_id; });
+    if (it == arrays.end()) {
+      arrays.push_back({var_id, image});
+    } else {
+      it->second = it->second.cup(image);
+    }
+    nodes_by_var[var_id].push_back(id);
+  }
+
+  // Look for the minimum value of each dimension (but the first one) among all arrays
+  const size_t arity = nodes.cbegin()->second.intervals.size();
+  dimension_offsets.assign(arity, 0);
+  for (size_t i = 1; i < arity; i++) {
+    Int min_value = numeric_limits<Int>::max();
+    for (const auto& [_, elements] : arrays) {
+      min_value = min(min_value, get_dimension_bounds(elements, i).first);
+    }
+    dimension_offsets[i] = -min_value;
+  }
+
   // We start to build out set of intervals from 0
   int current_max = 0;
   Set node_set;
   NodeWeight weights;
-
-  for (const auto& [id, node] : nodes) {
-    logging::sbg_log << "Defining interval for node " << id << " ";
-
-    // Define the interval and add it to the node set taking into account the current offset
-    // Create an offset for each equation node. We want that each equation has its
-    // own domain.
-    MultiDimInter array_of_nodes;
-    for (size_t i = 0; i < node.intervals.size(); i++) {
-      const auto& node_interval = node.intervals[i];
-
-      int interval_begin, interval_end;
-      if (i == 0) {
-        interval_begin = current_max;
-        interval_end = (node_interval.second - node_interval.first) + current_max;
-      } else {
-        interval_begin = node_interval.first;
-        interval_end = node_interval.second;
-      }
-      Interval interval = Interval(interval_begin, 1, interval_end);
-
-      array_of_nodes.emplaceBack(interval);
-      logging::sbg_log << interval << endl;
-
-      // set this node offset, the difference between the interval and the original one
-      node_offsets[id] = interval_begin - node_interval.first;
-
-      // udpate max value
-      if (i == 0) {
-        current_max = interval_end + 1;
-      }
+  for (const auto& [var_id, elements] : arrays) {
+    // Create an offset for each array, we want that each one has its own domain.
+    auto [begin, end] = get_dimension_bounds(elements, 0);
+    int offset = current_max - begin;
+    for (int id : nodes_by_var.at(var_id)) {
+      node_offsets[id] = offset;
     }
-    node_set = node_set.cup(key.createSet(OrderedSet(array_of_nodes)));
+
+    // udpate max value
+    current_max += end - begin + 1;
+
+    vector<Int> translation(dimension_offsets.begin(), dimension_offsets.end());
+    translation[0] = offset;
+    Set array = elements.translate(IntTuple(translation.begin(), translation.end()));
+    // Join the pieces of the array (e.g. borders and interior of a grid). Each array is compacted on
+    // its own, so different arrays stay as different pieces.
+    array.compact();
+    logging::sbg_log << "Defining array " << var_id << " " << elements << " -> " << array << endl;
+
+    int weight = weight_by_var[var_id].value_or(1);
+    if (weight != 1) {
+      weights.insert({array, weight});
+    }
+
+    node_set = node_set.cup(array);
   }
 
   // We save max value so edge domain will not collide with node domain
@@ -290,14 +377,7 @@ vector<pair<Var, ExpressionImpl>> read_left_vars(const Node& node, const string&
       continue;
     }
 
-    Var var = l_node;
-    ExpressionImpl exp;
-
-    for (const auto& values : var.exps) {
-      exp.push_back(LinearExpr(Rational(values.first, 1), Rational(values.second, 1)));
-    }
-
-    exps.push_back({var, exp});
+    exps.push_back({l_node, get_var_expression(l_node)});
   }
 
   return exps;
@@ -307,7 +387,14 @@ vector<pair<Var, ExpressionImpl>> read_left_vars(const Node& node, const string&
 /// @param pre_image  Subset of the domain of the expression we want to connect
 /// @param edge_domain  Domain of the map
 /// @param var_exp  Original expression of the variable
-Map create_set_edge_map(const Set& pre_image, const Set& edge_domain, const ExpressionImpl& var_exps, int set_offset)
+/// @param set_offset  Offset of the node, only applied to the first dimension
+/// @param dimension_offsets  Offset shared by all nodes for the rest of dimensions
+/// The map goes to the elements of the variable array (var_exps applied to pre_image), which is
+/// where create_set_of_nodes places each node.
+/// NOTE: it assumes var_exps has slope 0 or 1 in each dimension and that it is the expression of
+/// the node's first left hand side variable (true for every current input).
+Map create_set_edge_map(const Set& pre_image, const Set& edge_domain, const ExpressionImpl& var_exps, int set_offset,
+                        const vector<int>& dimension_offsets)
 {
   SBG::LIB::Map map;
 
@@ -318,9 +405,7 @@ Map create_set_edge_map(const Set& pre_image, const Set& edge_domain, const Expr
     if (var_exp.slope() == 0) {
       logging::sbg_log << "Creating constant interval" << endl;
       Int offset = var_exp.offset().numerator();
-      if (i == 0) {
-        offset += set_offset;
-      }
+      offset += (i == 0) ? set_offset : dimension_offsets[i];
 
       LinearExpr map_exp(var_exp.slope(), offset);
       map_exps.push_back(map_exp);
@@ -331,9 +416,7 @@ Map create_set_edge_map(const Set& pre_image, const Set& edge_domain, const Expr
 
     // We start from the original offset and substract the domain offset
     Int offset = var_exp.offset().numerator();
-    if (i == 0) {
-      offset += set_offset;
-    }
+    offset += (i == 0) ? set_offset : dimension_offsets[i];
 
     offset = offset - edge_domain.minElem()[i];
 
@@ -355,45 +438,28 @@ Map create_set_edge_map(const Set& pre_image, const Set& edge_domain, const Expr
   return map;
 }
 
-template <typename Set>
-Set get_node_domain(Node node)
+/// Creates the domain of a set-edge for a piece of the image intersection. As with nodes, the first
+/// dimension starts at max_value, and the other ones are the piece's shifted by dimension_offsets.
+Set get_edge_domain(const MultiDimInter& image_intersection_piece, const vector<int>& dimension_offsets, int& max_value)
 {
   SetAccessKey key = SetAccess::key();
-  // Domain of the node candidate
-  Set node_intervals;
-  MultiDimInter node_set_piece;
-  for (const auto& node_interval : node.intervals) {
-    Interval interval(node_interval.first, 1, node_interval.second);
-    node_set_piece.emplaceBack(interval);
+
+  const Interval& first_interval = image_intersection_piece[0];
+  MultiDimInter edge_domain(Interval(max_value, 1, max_value + first_interval.cardinal() - 1));
+  max_value += first_interval.cardinal();
+
+  for (size_t i = 1; i < image_intersection_piece.arity(); i++) {
+    const Interval& interval = image_intersection_piece[i];
+    edge_domain.emplaceBack(Interval(interval.begin() + dimension_offsets[i], interval.step(), interval.end() + dimension_offsets[i]));
   }
-  node_intervals = node_intervals.cup(key.createSet(OrderedSet(node_set_piece)));
 
-  return node_intervals;
+  logging::sbg_log << "get_edge_domain " << image_intersection_piece << " -> " << edge_domain << endl;
+
+  return key.createSet(OrderedSet(edge_domain));
 }
 
-Set get_edge_domain(Set image_intersection_set, Set& edge_set, int& max_value)
-{
-  SetAccessKey key = SetAccess::key();
-  logging::sbg_log << "get_edge_domain " << image_intersection_set << ", " << edge_set << endl;
-
-  Set edge_domain_set;
-
-  // we know it only has one dimension, so we take the first one
-  auto image_intersection_first_set_piece = key.pieces(get<OrderedSet>(key.impl(image_intersection_set))).front();
-  auto image_intersection_first_interval = image_intersection_first_set_piece[0];
-  auto domain_offset = image_intersection_first_interval.end() - image_intersection_first_interval.begin();
-
-  Interval edge_domain;
-  edge_domain = Interval(max_value, 1, max_value + domain_offset);
-  max_value = edge_domain.end() + 1;
-
-  edge_domain_set = edge_domain_set.cup(key.createSet(OrderedSet(edge_domain)));
-
-  return edge_domain_set;
-}
-
-tuple<Set, PWMap, PWMap, EdgeCost> create_graph_edges(const std::map<int, Node>& nodes, const map<int, int>& node_offsets, int& max_value,
-                                                      bool compact_maps)
+tuple<Set, PWMap, PWMap, EdgeCost> create_graph_edges(const std::map<int, Node>& nodes, const map<int, int>& node_offsets,
+                                                      const vector<int>& dimension_offsets, int& max_value, bool compact_maps)
 {
   SetAccessKey key = SetAccess::key();
   Set edge_set;              // Our set of edges
@@ -405,14 +471,12 @@ tuple<Set, PWMap, PWMap, EdgeCost> create_graph_edges(const std::map<int, Node>&
     logging::sbg_log << "Looking for connections with " << id << endl;
 
     // Define the equation intervals (without offsets)
-    Set current_node_domain;
     MultiDimInter interval_set_piece;
-    // assert(node.intervals.size() == 1);
     for (const auto& node_interval : node.intervals) {
       Interval interval(node_interval.first, 1, node_interval.second);
       interval_set_piece.emplaceBack(interval);
     }
-    current_node_domain = current_node_domain.cup(key.createSet(OrderedSet(interval_set_piece)));
+    Set current_node_domain = key.createSet(OrderedSet(interval_set_piece));
 
     vector<pair<Var, ExpressionImpl>> this_node_exps = read_left_vars(node);
 
@@ -428,7 +492,7 @@ tuple<Set, PWMap, PWMap, EdgeCost> create_graph_edges(const std::map<int, Node>&
       auto rhs_map = Map(current_node_domain, to_expression(right_exps));
       // This is the image *used* by this expression, wwe want to
       // check where is defined.
-      auto used_node_image = Map(current_node_domain, to_expression(right_exps)).image();
+      auto used_node_image = rhs_map.image();
 
       // Definitions of this variable are on defs field. We want to check if
       // intersects with any node
@@ -447,8 +511,8 @@ tuple<Set, PWMap, PWMap, EdgeCost> create_graph_edges(const std::map<int, Node>&
           }
 
           // Now, get the image.
-          auto node_candidate_CanonMap = Map(node_candidate_domain, to_expression(node_candidate_exps));
-          auto node_candidate_image = node_candidate_CanonMap.image();
+          auto node_candidate_map = Map(node_candidate_domain, to_expression(node_candidate_exps));
+          auto node_candidate_image = node_candidate_map.image();
 
           // we want to see if the intersection of the images is not empty
           auto candidate_image_intersection = node_candidate_image.intersection(used_node_image);
@@ -459,104 +523,46 @@ tuple<Set, PWMap, PWMap, EdgeCost> create_graph_edges(const std::map<int, Node>&
           logging::sbg_log << "Yes, it is: " << candidate_image_intersection << endl;
 
           // Now we need to create both maps, let's create their domain.
-          auto image_intersection_set = candidate_image_intersection;
-
           // we need to create an edge for each left hand side variable, that means a couple of maps for each one
           const auto& [_, exp] = *this_node_exps.begin();
 
-#if CHECK_1_N_REL
-          // we have to use the first map of candidate node
-          if (node_candidate_exps[0].slope() == 0) {
-            logging::sbg_log << "This should be 1-N " << node_candidate_domain << endl;
-            auto node_size = get_set_size(node_candidate_domain);
+          auto first_lhs_node_candidate = get_var_expression(node_candidate.lhs[0]);
 
-            Set edge_domain_set = get_edge_domain(image_intersection_set, edge_set, max_value);
-            MultiDimInter edge_domain_set_first_interval = *edge_domain_set.begin();
+          // Each piece of the intersection is a box, so it gets its own set-edge and maps.
+          for (const MultiDimInter& piece : key.pieces(get<OrderedSet>(key.impl(candidate_image_intersection)))) {
+            Set intersection_piece = key.createSet(OrderedSet(piece));
 
-            MultiDimInter first_interval = *node_candidate_domain.begin();
-            int offset = first_interval[0].begin() + node_offsets.at(i) - edge_domain_set_first_interval[0].begin();
-            logging::sbg_log << "node offset " << node_offsets.at(i) << ", " << edge_domain_set << " so offset is " << offset << endl;
-            Map to_node_candidate = Map(edge_domain_set, Expression(Rational(1), Rational(offset, 1)));
-            logging::sbg_log << "to_node_candidate " << to_node_candidate << endl;
+            int max_value_copy = max_value;
+            Set edge_domain_set = get_edge_domain(piece, dimension_offsets, max_value_copy);
 
-            logging::sbg_log << to_node_candidate << endl;
+            // Create map to node candidate
+            auto pre_image_candidate = node_candidate_map.preImage(intersection_piece);
+            auto new_node_candidate_map =
+                create_set_edge_map(pre_image_candidate, edge_domain_set, first_lhs_node_candidate, node_offsets.at(i), dimension_offsets);
+            logging::sbg_log << "map is " << new_node_candidate_map << endl;
+            logging::sbg_log << "image: " << new_node_candidate_map.image() << endl;
 
-            auto im = Interval(node_candidate_exps[0].offset().numerator(), 1, node_candidate_exps[0].offset().numerator());
-            auto im_set = key.createSet(OrderedSet(im));
+            // Create map to current node
+            auto pre_image_current_node = rhs_map.preImage(intersection_piece);
+            auto current_node_map =
+                create_set_edge_map(pre_image_current_node, edge_domain_set, exp, node_offsets.at(id), dimension_offsets);
+            logging::sbg_log << "map is " << current_node_map << endl;
+            logging::sbg_log << "image: " << current_node_map.image() << endl;
 
-            Map to_current_node = create_set_edge_map(im_set, edge_domain_set,
-                                                      ExpressionImpl{LinearExpr(0, node_candidate_exps[0].offset())}, node_offsets.at(id));
-            logging::sbg_log << "to_current_node " << to_current_node << endl;
-
-            lhs_maps.insert(to_current_node);
-            rhs_maps.insert(to_node_candidate);
-
-            continue;
-          } else if (exp[0].slope() == 0) {
-            logging::sbg_log << "This should be N-1" << endl;
-            auto first_interval_current_node_domain = *current_node_domain.begin();
-            auto node_size = first_interval_current_node_domain[0].end() - first_interval_current_node_domain[0].begin();
-
-            auto first_interval_image_intersection_set = key.pieces(get<OrderedSet>(key.impl(image_intersection_set))).front();
-            auto image_intersection_set_interval =
-                Interval(first_interval_image_intersection_set[0].begin(), 1, first_interval_image_intersection_set[0].begin() + node_size);
-            image_intersection_set = key.createSet(OrderedSet(image_intersection_set_interval));
-
-            Set edge_domain_set = get_edge_domain(image_intersection_set, edge_set, max_value);
-            auto edge_domain_set_first_interval = *edge_domain_set.begin();
-
-            int offset = first_interval_current_node_domain[0].begin() + node_offsets.at(id) - edge_domain_set_first_interval[0].begin();
-            Map to_current_node = Map(edge_domain_set, Expression(Rational(1), Rational(offset, 1)));
-            logging::sbg_log << "to_current_node " << to_current_node << endl;
-
-            auto im = Interval(exp[0].offset().numerator(), 1, exp[0].offset().numerator());
-            auto im_set = key.createSet(OrderedSet(im));
-            Map to_node_candidate = create_set_edge_map(im_set, edge_domain_set,
-                                                        ExpressionImpl{LinearExpr(0, node_candidate_exps[0].offset())}, node_offsets.at(i));
-            logging::sbg_log << "to_node_candidate " << to_node_candidate << endl;
-
-            lhs_maps.insert(to_current_node);
-            rhs_maps.insert(to_node_candidate);
-
-            continue;
+            if (not(current_node_map.image() == new_node_candidate_map.image())) {
+              lhs_maps.insert(current_node_map);
+              rhs_maps.insert(new_node_candidate_map);
+              edge_set = edge_set.cup(edge_domain_set);
+              max_value = max_value_copy;
+              // Cost 1 is the default value, there is no need to store it
+              if (var.cost != 1) {
+                costs.insert({edge_domain_set, var.cost});
+              }
+            } else {
+              logging::sbg_log << "ignoring it since it's a reflexive conexion" << endl;
+            }
+            logging::sbg_log << "----" << endl;
           }
-#endif
-
-          auto edge_set_copy = edge_set;
-          int max_value_copy = max_value;
-          Set edge_domain_set = get_edge_domain(image_intersection_set, edge_set_copy, max_value_copy);
-
-          // Create map to node candidate
-          auto first_lhs_node_candidate = ExpressionImpl{
-              LinearExpr(Rational(node_candidate.lhs[0].exps[0].first, 1), Rational(node_candidate.lhs[0].exps[0].second, 1))};
-          auto pre_ima_candidate = node_candidate_CanonMap.domain();
-          logging::sbg_log << "pre_ima_candidate " << pre_ima_candidate << " from " << node_candidate_CanonMap << endl;
-          auto node_candidate_map = create_set_edge_map(pre_ima_candidate, edge_domain_set, first_lhs_node_candidate, node_offsets.at(i));
-          auto node_candidate_map_image = node_candidate_map.image();
-          logging::sbg_log << "map is " << node_candidate_map << endl;
-          logging::sbg_log << "image: " << node_candidate_map_image << endl;
-
-          // Create map to current node
-          auto pre_image_current_node = rhs_map.preImage(image_intersection_set);
-
-          auto im_map = Map(pre_image_current_node, to_expression(exp));
-          auto im = im_map.domain();
-          auto current_node_map = create_set_edge_map(im, edge_domain_set, exp, node_offsets.at(id));
-          auto current_node_map_image = current_node_map.image();
-          logging::sbg_log << "map is " << current_node_map << endl;
-          logging::sbg_log << "image: " << current_node_map_image << endl;
-
-          if (not(current_node_map_image == node_candidate_map_image)) {
-            lhs_maps.insert(current_node_map);
-            rhs_maps.insert(node_candidate_map);
-            edge_set = edge_set_copy;
-            max_value = max_value_copy;
-          } else {
-            logging::sbg_log << "ignoring it since it's a reflexive conexion" << endl;
-          }
-          logging::sbg_log << "----" << endl;
-
-          costs.insert({edge_domain_set, var.cost});
         }
       }
     }
@@ -575,18 +581,21 @@ tuple<Set, PWMap, PWMap, EdgeCost> create_graph_edges(const std::map<int, Node>&
 /// @return
 SBG::LIB::WeightedSBGraph create_sb_graph(const std::map<int, Node>& nodes, bool compact_maps)
 {
-  int max_value = 0;  // We track the max value, so we avoid domain collision between edges and nodes
-  map<int, int> node_offsets;
+  int max_value = 0;              // We track the max value, so we avoid domain collision between edges and nodes
+  map<int, int> node_offsets;     // First dimension offset of each node
+  vector<int> dimension_offsets;  // Offset of the rest of dimensions, shared by all nodes
 
   // Now, we create our set of nodes.
-  auto [node_set, weights] = create_set_of_nodes(nodes, node_offsets, max_value);
+  auto [node_set, weights] = create_set_of_nodes(nodes, node_offsets, dimension_offsets, max_value);
   logging::sbg_log << "node_set " << node_set << endl;
 
   // Create edges and maps.
-  auto [edge_set, left_maps, right_maps, costs] = create_graph_edges(nodes, node_offsets, max_value, compact_maps);
+  auto [edge_set, left_maps, right_maps, costs] = create_graph_edges(nodes, node_offsets, dimension_offsets, max_value, compact_maps);
 
   // Now, let's create a graph
   SBG::LIB::WeightedSBGraph graph(node_set, PWMap(), left_maps, right_maps, PWMap());  // This will be our graph
+  graph.set_node_weights(weights);
+  graph.set_edge_costs(costs);
 
   return graph;
 }
@@ -821,7 +830,7 @@ size_t get_partition_size(const vector<Set>& node, const NodeWeight& node_weight
 {
   size_t size = 0;
   for (const auto& set_piece : node) {
-    size += set_piece.cardinal();
+    size += get_node_size(set_piece, node_weight);
   }
 
   return size;
@@ -833,16 +842,13 @@ unsigned get_edge_set_cost(const MultiDimInter& edges, const EdgeCost& edge_cost
     return 0;
   }
 
-  int weight = get_set_cost(edges, edge_cost);  // currently, all edges have cost 1
-
-  unsigned acc = edges[0].end() - edges[0].begin() + 1;
-
-  for (size_t i = 1; i < edges.arity(); i++) {
-    auto interval = edges[i];
-    acc = acc * (interval.end() - interval.begin() + 1);
+  // Edges with cost 1 are not stored, so each edge counts 1 plus the extra cost of the stored ones it
+  // belongs to. It works even if the piece spans edge sets with different costs.
+  const Set edges_set = to_set(edges);
+  unsigned acc = edges.cardinal();
+  for (const auto& [cost_set, cost] : edge_cost) {
+    acc += edges_set.intersection(cost_set).cardinal() * (cost - 1);
   }
-
-  acc *= weight;
 
   return acc;
 }
